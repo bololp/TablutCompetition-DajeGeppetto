@@ -329,6 +329,15 @@ public class Negamax {
 	/** Risultato dell'ultima interrogazione della TT (riusato: si legge subito, prima di ricorrere). */
 	private final TranspositionTable.ProbeResult probe = new TranspositionTable.ProbeResult();
 
+	// ---- estensioni (quiescenza, estensione delle minacce): spente nel default, si veda ExtensionOptions ----
+	private ExtensionOptions ext = ExtensionOptions.OFF;
+	private boolean qsActive, extActive;
+	/** Estensioni gia' fatte lungo il percorso fino al nodo di indice {@code sp} (scritto all'ingresso del nodo, letto dal figlio). */
+	private int[] extCount = new int[0];
+	private long qsNodes, extensions;
+	/** Contatori dell'ultima ricerca (nodi di quiescenza, estensioni concesse), per i test e le misure. */
+	public long lastQsNodes, lastExtensions;
+
 	private long deadline;
 	private boolean timeUp;
 	private int nodeCounter;
@@ -481,6 +490,7 @@ public class Negamax {
 		this.isHelper = true;
 		this.pruning = main.pruning;
 		allocStacks(main.maxDepth + 3);
+		applyExtensions(main.ext);
 	}
 
 	private static int[][] newCounterMove(int orderingMode) {
@@ -648,6 +658,11 @@ public class Negamax {
 		this.pvsReSearches = 0;
 		this.nullTries = this.nullCuts = this.nullVerifies = this.nullVerifyFails = this.lmrReductions = this.lmrReSearches = this.lmrCancelled = this.aspFailLow = this.aspFailHigh = 0;
 		this.rootIterDepth = 0;
+		this.qsNodes = 0;
+		this.extensions = 0;
+		if (extActive) {
+			extCount[0] = 0;
+		}
 		rollKillersForNewSearch();
 		for (int[] h : historyScore) {
 			for (int i = 0; i < h.length; i++) {
@@ -671,7 +686,7 @@ public class Negamax {
 		final int mySign = (s.turn == BoardConstants.WHITE_TURN) ? 1 : -1;
 
 		// Storia: copia nello stack interno, che la ricerca estende/accorcia ma che non altera mai l'array del chiamante.
-		ensureHist(history.size() + maxDepth + 8);
+		ensureHist(history.size() + maxDepth + 8 + ext.extraPlies());
 		histLen = history.copyKeysTo(histKeys, 0);
 		histBase = 0;
 
@@ -787,6 +802,8 @@ public class Negamax {
 			}
 		}
 
+		this.lastQsNodes = qsNodes;
+		this.lastExtensions = extensions;
 		this.lastDepthReached = depthReached;
 		this.lastNodeCount = nodeCounter;
 		this.lastScore = bestScore;
@@ -990,11 +1007,13 @@ public class Negamax {
 		final FastState s = st;
 		final byte winner = s.winner;
 		if (winner != FastState.WINNER_NONE) {
+			// In quiescenza la profondita' residua e' negativa: una vittoria resta comunque un punteggio di vittoria dimostrata (>= WIN_SCORE). Senza quiescenza depth >= 0 e il valore e' quello di sempre.
+			final int wd = depth < 0 ? 0 : depth;
 			if (winner == FastState.WINNER_WHITE) {
-				return perspective * (WIN_SCORE + depth); // vince prima => punteggio piu' alto
+				return perspective * (WIN_SCORE + wd); // vince prima => punteggio piu' alto
 			}
 			if (winner == FastState.WINNER_BLACK) {
-				return perspective * (-(WIN_SCORE + depth));
+				return perspective * (-(WIN_SCORE + wd));
 			}
 			return 0; // pareggio
 		}
@@ -1003,6 +1022,20 @@ public class Negamax {
 		if (incomingReduction > 0 && forcing(s)) {
 			depth += incomingReduction;
 			lmrCancelled++;
+		}
+
+		// Estensione delle minacce (spenta nel default): il lato al tratto e' minacciato, si cerca un ply in piu' (al massimo ext.max per percorso).
+		if (extActive) {
+			int e = sp > 0 ? extCount[sp - 1] : 0;
+			if (depth >= ext.extMinDepth && e < ext.extMax && threatened(s)) {
+				depth++;
+				e++;
+				extensions++;
+			}
+			extCount[sp] = e;
+		}
+		if (depth < 0) {
+			return quiesce(depth, alpha, beta, perspective, sp); // semi-mossa di quiescenza: niente TT
 		}
 
 		double alphaOriginal = alpha;
@@ -1041,6 +1074,9 @@ public class Negamax {
 		}
 
 		if (depth == 0) {
+			if (qsActive) {
+				return quiesce(0, alpha, beta, perspective, sp);
+			}
 			return perspective * clampEval(inc != null ? inc.evaluate(sp, s) : evaluator.evaluate(s));
 		}
 
@@ -1117,7 +1153,7 @@ public class Negamax {
 		final int sideIdx = (s.turn == BoardConstants.WHITE_TURN) ? 0 : 1;
 		// Con le riduzioni accese la profondita' residua non e' piu' (profondita' dell'iterazione - ply): l'indice di killer/history e' il ply vero.
 		// Senza riduzioni le due espressioni coincidono (e il codice storico e' quello di prima, anche per i test che chiamano negamax a mano).
-		final int ply = (nullActive || lmrActive) ? Math.min(killers.length - 1, sp) : Math.max(0, Math.min(killers.length - 1, rootIterDepth - depth));
+		final int ply = (nullActive || lmrActive || extActive || qsActive) ? Math.min(killers.length - 1, sp) : Math.max(0, Math.min(killers.length - 1, rootIterDepth - depth));
 		if (orderingMode != ORDER_NONE) {
 			orderScore = scoreStack[sp];
 			if ((orderingMode & ORDER_EXT_MASK) != 0) {
@@ -1636,6 +1672,112 @@ public class Negamax {
 
 	public PruningOptions getPruning() {
 		return pruning;
+	}
+
+	/**
+	 * Imposta quiescenza e estensione delle minacce ({@link ExtensionOptions}); {@code null} = {@link ExtensionOptions#OFF}. Va chiamato a ricerca ferma.
+	 * Con {@code OFF} la ricerca e' identica a quella storica. Ritorna {@code this}.
+	 */
+	public Negamax setExtensions(ExtensionOptions e) {
+		applyExtensions(e == null ? ExtensionOptions.OFF : e);
+		final Negamax[] hs = helpers;
+		if (hs != null) {
+			for (Negamax h : hs) {
+				if (h != null) {
+					h.applyExtensions(this.ext);
+				}
+			}
+		}
+		return this;
+	}
+
+	public ExtensionOptions getExtensions() {
+		return ext;
+	}
+
+	private void applyExtensions(ExtensionOptions e) {
+		this.ext = e;
+		this.qsActive = e.qs;
+		this.extActive = e.threat;
+		if (e.any()) {
+			allocStacks(maxDepth + 3 + e.extraPlies()); // la ricerca scende fino a maxDepth + estensioni + quiescenza
+			if (extCount.length < undoStack.length) {
+				extCount = new int[undoStack.length];
+			}
+		}
+	}
+
+	/**
+	 * Il lato al tratto e' minacciato di perdere alla mossa successiva: Nero con il Re che ha una via di celle vuote fino al bordo (la minaccia e' ESATTA: il Re
+	 * che raggiunge il bordo vince) oppure, con {@code ext.white}, Bianco con una pedina nera adiacente al Re (sovrastima). Sottoinsieme di {@link #forcing}.
+	 */
+	private boolean threatened(FastState s) {
+		if (s.turn == BoardConstants.WHITE_TURN && !ext.extWhite) {
+			return false;
+		}
+		return forcing(s);
+	}
+
+	/**
+	 * Quiescenza: a profondita' residua {@code depth <= 0} (0 = il foglio, -1 = una semi-mossa tattica dopo, ...) si cercano solo catture e vittorie immediate, con la
+	 * valutazione statica come limite inferiore (stand-pat). Chiamata da {@link #negamax} DOPO il controllo di fine partita, il conteggio dei nodi e il controllo del tempo.
+	 * Non usa la TT. Se il lato al tratto non ha mosse perde, come in {@link #negamax}.
+	 */
+	private double quiesce(int depth, double alpha, double beta, int perspective, int sp) {
+		qsNodes++;
+		final FastState s = st;
+		final int[] moves = moveStack[sp];
+		final int nMoves = s.generateMoves(moves);
+		if (nMoves == 0) {
+			final double absolute = (s.turn == BoardConstants.WHITE_TURN) ? -WIN_SCORE : WIN_SCORE; // depth <= 0: come per le vittorie in quiescenza
+			return perspective * absolute;
+		}
+		final double standPat = perspective * clampEval(inc != null ? inc.evaluate(sp, s) : evaluator.evaluate(s));
+		final boolean evade = ext.qsEvade && -depth < ExtensionOptions.QS_EVADE_PLIES && (s.turn == BoardConstants.BLACK_TURN || ext.extWhite) && forcing(s);
+		double best;
+		if (evade) {
+			best = Double.NEGATIVE_INFINITY; // minacciato: non puo' fermarsi, deve parare
+		} else {
+			if (standPat >= beta) {
+				return standPat;
+			}
+			best = standPat;
+			if (standPat > alpha) {
+				alpha = standPat;
+			}
+		}
+		if (-depth >= ext.qsDepth) {
+			return evade ? standPat : best; // limite di quiescenza: valuta
+		}
+		// mosse da cercare: le tattiche (catture, vittorie), ordinate dalla piu' forte; sotto minaccia, tutte
+		final int[] order = scoreStack[sp];
+		int n = 0;
+		for (int i = 0; i < nMoves; i++) {
+			final int a = moves[i];
+			final int tv = s.tacticalValue(a);
+			if (tv > 0 || evade) {
+				moves[n] = a;
+				order[n] = tv;
+				n++;
+			}
+		}
+		for (int mi = 0; mi < n; mi++) {
+			selectBest(moves, order, mi, n);
+			final double score = -exploreChild(moves[mi], depth - 1, -beta, -alpha, -perspective, sp);
+			if (timeUp) {
+				return 0;
+			}
+			if (score > best) {
+				best = score;
+			}
+			if (best > alpha) {
+				alpha = best;
+			}
+			if (alpha >= beta) {
+				break;
+			}
+		}
+		return best;
 	}
 
 	/** Thread effettivi: la condivisione avviene solo tramite la TT, quindi senza TT (o per un helper) si cerca a thread singolo. */

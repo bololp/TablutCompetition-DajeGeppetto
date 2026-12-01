@@ -16,6 +16,7 @@ import it.unibo.ai.didattica.competition.tablut.aiplayer.MoveSearcher;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.Negamax;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.NegamaxSearcher;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.OrderingSpec;
+import it.unibo.ai.didattica.competition.tablut.aiplayer.ExtensionOptions;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.PruningOptions;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.TranspositionTable;
 import it.unibo.ai.didattica.competition.tablut.aiplayer.ProgressEvaluator;
@@ -135,6 +136,12 @@ public class TablutNegamaxClient extends TablutClient {
 	/** Come sopra con le tecniche di riduzione dell'albero ({@code prune=}); con {@link PruningOptions#OFF} e' la ricerca storica. Solo per il Negamax. */
 	static MoveSearcher buildSearcher(String algo, String mctsSpec, Evaluator evaluator, int threads, long margin, int order, int ttLog2, boolean twoSlot,
 			boolean exactKeys, PruningOptions pruning) {
+		return buildSearcher(algo, mctsSpec, evaluator, threads, margin, order, ttLog2, twoSlot, exactKeys, pruning, ExtensionOptions.OFF);
+	}
+
+	/** Come sopra con quiescenza ed estensione delle minacce ({@code ext=}); con {@link ExtensionOptions#OFF} la ricerca e' quella di prima. Solo per il Negamax. */
+	static MoveSearcher buildSearcher(String algo, String mctsSpec, Evaluator evaluator, int threads, long margin, int order, int ttLog2, boolean twoSlot,
+			boolean exactKeys, PruningOptions pruning, ExtensionOptions extensions) {
 		if (normalizeAlgo(algo).equals("mcts")) {
 			final MctsConfig cfg = MctsConfig.parse(mctsSpec);
 			if (cfg.maxNodes == 0) {
@@ -144,7 +151,7 @@ public class TablutNegamaxClient extends TablutClient {
 		}
 		final TranspositionTable table = exactKeys ? new ExactTranspositionTable(1 << ttLog2, twoSlot) : null;
 		return new NegamaxSearcher(new Negamax(evaluator, 40, true, 1 << ttLog2, true, order, threads, twoSlot, table).setThreads(threads)
-				.setSafetyMarginMillis(margin).setPruning(pruning));
+				.setSafetyMarginMillis(margin).setPruning(pruning).setExtensions(extensions));
 	}
 
 	static boolean isKnownEvalBackend(String name) {
@@ -326,6 +333,7 @@ public class TablutNegamaxClient extends TablutClient {
 		String mctsSpec = "";
 		String evalBackend = "auto";
 		String progressSpec = "off"; // termine di progresso per reti sature: progress=on | basso:alto:pesoBianco:pesoNero
+		ExtensionOptions extensions = ExtensionOptions.OFF; // quiescenza / estensione delle minacce: opt-in con ext=..., spente di default
 		PruningOptions pruning = PruningOptions.OFF; // null-move / LMR / aspirazione: opt-in con prune=..., spente di default
 		for (int i = 3; i < args.length; i++) {
 			final String low = args[i].toLowerCase();
@@ -347,6 +355,8 @@ public class TablutNegamaxClient extends TablutClient {
 				} else if (low.startsWith("margin=")) {
 					margin = Math.max(0, Long.parseLong(args[i].substring("margin=".length()).trim()));
 					marginGiven = true;
+				} else if (low.startsWith("ext=")) {
+					extensions = ExtensionOptions.parse(args[i].substring("ext=".length()).trim()); // lancia se non valida
 				} else if (low.startsWith("prune=")) {
 					pruning = PruningOptions.parse(args[i].substring("prune=".length()).trim()); // lancia se non valida: allora resta quella di prima
 				} else if (low.startsWith("progress=")) {
@@ -383,6 +393,10 @@ public class TablutNegamaxClient extends TablutClient {
 		if (pruning.any() && algo.equals("mcts")) {
 			System.out.println("ATTENZIONE: 'prune=' ignorato perche' l'algoritmo e' mcts (riguarda solo il negamax).");
 			pruning = PruningOptions.OFF;
+		}
+		if (extensions.any() && algo.equals("mcts")) {
+			System.out.println("ATTENZIONE: 'ext=' ignorato perche' l'algoritmo e' mcts (riguarda solo il negamax).");
+			extensions = ExtensionOptions.OFF;
 		}
 		if (exactKey && algo.equals("mcts")) {
 			System.out.println("ATTENZIONE: 'exactkey=' ignorato perche' l'MCTS non ha una transposition table.");
@@ -428,7 +442,7 @@ public class TablutNegamaxClient extends TablutClient {
 				: "disattivata";
 
 		// la ricerca si costruisce PRIMA del banner: cosi' il banner descrive la TT effettivamente creata
-		final MoveSearcher searcher = buildSearcher(algo, mctsSpec, evaluator, threads, margin, order, ttLog2, twoSlot, exactKey, pruning);
+		final MoveSearcher searcher = buildSearcher(algo, mctsSpec, evaluator, threads, margin, order, ttLog2, twoSlot, exactKey, pruning, extensions);
 		final boolean exactTt = searcher instanceof NegamaxSearcher
 				&& ((NegamaxSearcher) searcher).negamax().transpositionTable() instanceof ExactTranspositionTable;
 
@@ -442,7 +456,7 @@ public class TablutNegamaxClient extends TablutClient {
 			System.out.println("Negamax client - ruolo: " + role + " - timeout: " + timeout + "s - server: " + ipAddress
 					+ " - thread di ricerca: " + threads + " - ordinamento: " + orderName + " (modo " + order + ") - TT: 2^" + ttLog2 + " voci ("
 					+ ttBytes(ttLog2, exactTt) / (1 << 20) + " MB, " + (twoSlot ? "due slot" : "slot singolo") + (exactTt ? ", chiave esatta" : ", hash") + ") - cache valutazioni: " + evCacheDesc
-					+ " - margine: " + margin + " ms" + (pruning.any() ? " - potatura: " + pruning : ""));
+					+ " - margine: " + margin + " ms" + (pruning.any() ? " - potatura: " + pruning : "") + (extensions.any() ? " - estensioni: " + extensions : ""));
 		}
 
 		TablutNegamaxClient client = new TablutNegamaxClient(role, algo, timeout, ipAddress, searcher);
